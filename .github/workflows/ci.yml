@@ -1,0 +1,121 @@
+name: CI
+
+on:
+    pull_request:
+        branches:
+            - master
+    push:
+        branches:
+            - master
+
+permissions:
+    contents: read
+
+concurrency:
+    group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+    salesforce-tests:
+        name: Salesforce tests
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        runs-on: ubuntu-latest
+        timeout-minutes: 50
+        env:
+            URL: https://developer.salesforce.com/media/salesforce-cli/sfdx-linux-amd64.tar.xz
+            SFDX_AUTOUPDATE_DISABLE: false
+            SFDX_USE_GENERIC_UNIX_KEYCHAIN: true
+            SFDX_DOMAIN_RETRY: 300
+            SFDX_DISABLE_APP_HUB: true
+            SFDX_LOG_LEVEL: DEBUG
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 25.2.1
+                  cache: npm
+
+            - name: Install npm dependencies
+              run: npm ci
+
+            - name: Decrypt Salesforce server key
+              env:
+                  encrypted_372037a9f72d_key: ${{ secrets.ENCRYPTED_372037A9F72D_KEY }}
+                  encrypted_372037a9f72d_iv: ${{ secrets.ENCRYPTED_372037A9F72D_IV }}
+              run: |
+                  missing=""
+                  [ -n "$encrypted_372037a9f72d_key" ] || missing="$missing ENCRYPTED_372037A9F72D_KEY"
+                  [ -n "$encrypted_372037a9f72d_iv" ] || missing="$missing ENCRYPTED_372037A9F72D_IV"
+                  if [ -n "$missing" ]; then
+                      echo "Missing GitHub Actions secrets:$missing"
+                      exit 1
+                  fi
+                  openssl aes-256-cbc -K "$encrypted_372037a9f72d_key" -iv "$encrypted_372037a9f72d_iv" -in assets/server.key.enc -out assets/server.key -d
+                  chmod 600 assets/server.key
+
+            - name: Install Salesforce CLI
+              run: |
+                  mkdir sfdx
+                  wget -qO- "$URL" | tar xJ -C sfdx --strip-components 1
+                  ./sfdx/install
+                  echo "PATH=./sfdx/$(pwd):$PATH" >> "$GITHUB_ENV"
+
+            - name: Authenticate Salesforce CLI
+              env:
+                  CONSUMERKEY: ${{ secrets.CONSUMERKEY }}
+                  USERNAME: ${{ secrets.USERNAME }}
+              run: |
+                  missing=""
+                  [ -n "$CONSUMERKEY" ] || missing="$missing CONSUMERKEY"
+                  [ -n "$USERNAME" ] || missing="$missing USERNAME"
+                  if [ -n "$missing" ]; then
+                      echo "Missing GitHub Actions secrets:$missing"
+                      exit 1
+                  fi
+                  sfdx --version
+                  sfdx plugins --core
+                  sfdx force:auth:jwt:grant --clientid "$CONSUMERKEY" --jwtkeyfile assets/server.key --username "$USERNAME" --setdefaultusername --setalias sdk
+
+            - name: Deploy and run local Apex tests
+              run: sfdx force:mdapi:deploy --deploydir src --wait -1 --testlevel RunLocalTests --targetusername sdk
+
+    release:
+        name: Release
+        needs: salesforce-tests
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && needs.salesforce-tests.result == 'success'
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+        permissions:
+            contents: write
+            issues: write
+            pull-requests: write
+        steps:
+            - uses: actions/checkout@v4
+              with:
+                  fetch-depth: 0
+
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 25.2.1
+                  cache: npm
+
+            - name: Install npm dependencies
+              run: npm ci
+
+            - name: semantic-release
+              env:
+                  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+              run: npx semantic-release
+
+    ci-status:
+        name: CI Status
+        if: always()
+        needs: [salesforce-tests, release]
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        steps:
+            - if: >-
+                  (needs.salesforce-tests.result != 'success' && needs.salesforce-tests.result != 'skipped') ||
+                  (needs.release.result != 'success' && needs.release.result != 'skipped')
+              run: exit 1
